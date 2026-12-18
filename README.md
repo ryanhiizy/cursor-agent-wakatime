@@ -6,13 +6,26 @@ WakaTime heartbeats for Cursor Agent on macOS, native Linux, Windows, and WSL.
 
 ## What It Does
 
-- Installs Cursor `afterAgentResponse`, `afterFileEdit`, and `postToolUse` hooks.
+- Installs Cursor `beforeSubmitPrompt`, `afterAgentResponse`, `afterFileEdit`, `postToolUse`, and `stop` hooks.
 - Records files edited by Cursor Agent file-edit and write-tool events during a turn.
 - Sends a WakaTime heartbeat after completed Cursor Agent responses.
 - Attributes activity to the edited files when Cursor exposes them through hook payloads.
 - Falls back to project-level app activity when no file path is available.
+- Counts the whole agent run, not just the moments a hook fired (see [Agent Run Time](#agent-run-time)).
 
 > All Cursor Agent activity is tracked. When there is no detected file edit, WakaTime may show that activity as project-level `Other` time.
+
+## Agent Run Time
+
+A long agent turn (thinking, running tools, waiting on a build) used to show up as a few minutes, because WakaTime only saw heartbeats when a response or edit landed and drops gaps over 15 minutes.
+
+- `beforeSubmitPrompt` records the turn's start in `~/.wakatime/cursor-agent-wakatime-spans/<conversation_id>.json`.
+- `afterAgentResponse` and `stop` send one `ai coding` app heartbeat every 2 minutes from the start to now, backdated with `--time`, in a single `--extra-heartbeats` call. `afterAgentResponse` moves the start up, `stop` clears it, so nothing is sent twice.
+- A new turn in the same chat that starts 5 minutes or less after the last one ended fills that gap too.
+- A start older than 6 hours is treated as stale (crash, force quit) and dropped. Span files are per conversation, so parallel chats never share state.
+- Git worktrees roll up to the main repo's project name.
+
+WakaTime gives each moment to one project, so parallel agents in different projects split that time between them on the dashboard.
 
 ## Prerequisites
 
@@ -58,13 +71,14 @@ Install keeps existing hooks from other tools, replaces any previous `cursor-age
 
 | Command | Purpose |
 | --- | --- |
-| `cursor-agent-wakatime install` | Add Cursor `afterAgentResponse`, `afterFileEdit`, and `postToolUse` hooks. |
+| `cursor-agent-wakatime install` | Add Cursor `beforeSubmitPrompt`, `afterAgentResponse`, `afterFileEdit`, `postToolUse`, and `stop` hooks. |
 | `cursor-agent-wakatime uninstall` | Remove only this package's Cursor hook entries. |
 | `cursor-agent-wakatime status` | Print hook, log, state, WakaTime CLI, and installed command paths. |
 | `cursor-agent-wakatime doctor` | Check that WakaTime CLI/config paths are available. |
 | `cursor-agent-wakatime test` | Send one project heartbeat for the current directory. |
 | `cursor-agent-wakatime test-wsl` | Compatibility alias for WSL installs. |
 | `cursor-agent-wakatime test-windows` | Send one test heartbeat through the Windows hook path when available. |
+| `cursor-agent-wakatime send-span --start <unix> --end <unix> --cwd <dir> [--dry-run]` | Send one finished span the way the hooks do, and wait for it. For backfilling turns the hooks missed. Repeat sends don't add time. Spans over 6 hours are refused, so split them. `--dry-run` prints the project and beat count. |
 
 ## Files Written
 
@@ -77,6 +91,7 @@ macOS/native Linux:
 | `~/.wakatime/cursor-agent-wakatime.config.json` | Package config. |
 | `~/.wakatime/cursor-agent-wakatime.json` | Stores the last heartbeat timestamp/signature so repeated hook runs do not spam duplicate WakaTime heartbeats. |
 | `~/.wakatime/cursor-agent-wakatime-turns/*.jsonl` | Temporary edited-file queue log used to keep edit hooks lightweight. |
+| `~/.wakatime/cursor-agent-wakatime-spans/<conversation_id>.json` | Open agent turn start and last end, for span heartbeats. Pruned after 6 hours. |
 
 Windows Cursor working on a WSL project:
 

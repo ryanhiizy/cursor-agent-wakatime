@@ -437,6 +437,8 @@ test("native installed hooks preserve CLI overrides and send Linux file/project 
     assert.equal(hooks.afterAgentResponse.length, 1);
     assert.equal(hooks.afterFileEdit.length, 1);
     assert.equal(hooks.postToolUse.length, 1);
+    assert.equal(hooks.beforeSubmitPrompt.length, 1);
+    assert.equal(hooks.stop.length, 1);
     const base = { conversation_id: "c", generation_id: "g", workspace_roots: [project] };
     const invoke = (event, payload) => {
       const result = spawnSync("/bin/sh", ["-c", hooks[event][0].command], {
@@ -444,7 +446,7 @@ test("native installed hooks preserve CLI overrides and send Linux file/project 
         env: { ...process.env, CURSOR_PROJECT_DIR: "", WAKATIME_CLI_PATH: "/missing/cli" },
       });
       assert.equal(result.status, 0, result.stderr);
-      assert.deepEqual(JSON.parse(result.stdout), {});
+      assert.deepEqual(JSON.parse(result.stdout), event === "beforeSubmitPrompt" ? { continue: true } : {});
     };
     invoke("afterFileEdit", { file_path: source });
     assert.equal(fs.existsSync(capture), false);
@@ -463,6 +465,19 @@ test("native installed hooks preserve CLI overrides and send Linux file/project 
     assert.equal(calls[1][calls[1].indexOf("--entity-type") + 1], "app");
     invoke("afterAgentResponse", { generation_id: "next" });
     assert.equal(fs.readFileSync(capture, "utf8").trim().split("\n").length, 2);
+
+    invoke("beforeSubmitPrompt", { conversation_id: "span", prompt: "hi" });
+    invoke("stop", { conversation_id: "span", status: "completed" });
+    const deadline = Date.now() + 3000;
+    const findSpanCall = () => fs.readFileSync(capture, "utf8").trim().split("\n").map(JSON.parse).find((args) => args.includes("--extra-heartbeats"));
+    while (!findSpanCall() && Date.now() < deadline) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+    const spanCall = findSpanCall();
+    assert.ok(spanCall, "stop after beforeSubmitPrompt sends a span heartbeat");
+    assert.equal(spanCall[spanCall.indexOf("--project") + 1], path.basename(project));
+    assert.equal(spanCall[spanCall.indexOf("--category") + 1], "ai coding");
+    assert.ok(Number(spanCall[spanCall.indexOf("--time") + 1]) > 0);
   } finally {
     console.log = originalLog;
     fs.rmSync(home, { recursive: true, force: true });
@@ -473,4 +488,34 @@ test("native WakaTime command options support explicit paths", () => {
   assert.equal(cli.parseOptions(["--wakatime-cli", "/custom/cli"]).wakatimeCli, "/custom/cli");
   assert.equal(cli.parseOptions(["--wakatime-config=/custom/config"]).wakatimeConfig, "/custom/config");
   assert.throws(() => cli.parseOptions(["--wakatime-cli"]), /Missing value/);
+});
+
+test("send-span sends a finished span through wakatime-cli and waits for it", () => {
+  const { spawnSync } = require("node:child_process");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-send-span-"));
+  const project = path.join(home, "proj");
+  const binary = path.join(home, "capture-cli");
+  const capture = path.join(home, "calls.jsonl");
+  fs.mkdirSync(project);
+  fs.writeFileSync(binary, `#!${process.execPath}\nconst fs=require('node:fs');fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({args:process.argv.slice(2),stdin:fs.readFileSync(0,'utf8')}) + '\\n');\n`, { mode: 0o755 });
+  const bin = path.join(__dirname, "..", "bin", "cursor-agent-wakatime.js");
+  const run = (args) => spawnSync(process.execPath, [bin, "send-span", ...args], {
+    encoding: "utf8", env: { ...process.env, HOME: home, WAKATIME_CLI_PATH: binary },
+  });
+  try {
+    const sent = run(["--start", "1000", "--end", "1600", "--cwd", project]);
+    assert.equal(sent.status, 0, sent.stderr);
+    assert.equal(JSON.parse(sent.stdout).beats, 6);
+    const [call] = fs.readFileSync(capture, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(call.args[call.args.indexOf("--time") + 1], "1600");
+    assert.equal(call.args[call.args.indexOf("--project") + 1], "proj");
+    assert.deepEqual(JSON.parse(call.stdin).map((beat) => beat.time), [1000, 1120, 1240, 1360, 1480]);
+
+    assert.equal(run(["--start", "1000", "--end", "1600", "--cwd", project, "--dry-run"]).status, 0);
+    assert.equal(run(["--start", "0", "--end", "21601", "--cwd", project]).status, 1);
+    assert.equal(run(["--start", "1000", "--cwd", project]).status, 1);
+    assert.equal(fs.readFileSync(capture, "utf8").trim().split("\n").length, 1);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
